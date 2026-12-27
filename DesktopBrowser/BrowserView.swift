@@ -29,6 +29,70 @@ private final class Browser: NSObject, ObservableObject, WKNavigationDelegate, W
 
     private static let desktopUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Safari/605.1.15"
 
+    private static let githubAssetsScript = """
+        (() => {
+            if (location.hostname !== 'github.com' && !location.hostname.endsWith('.github.com')) return;
+            const pending = new WeakSet();
+
+            const loadAssets = async fragment => {
+                if (pending.has(fragment) || !fragment.isConnected) return;
+                const details = fragment.closest('details');
+                if (details && !details.open) return;
+                const source = fragment.getAttribute('src');
+                if (!source || !source.includes('/expanded_assets/')) return;
+                pending.add(fragment);
+
+                const controller = new AbortController();
+                const timeout = setTimeout(() => controller.abort(), 20000);
+                try {
+                    const response = await fetch(source, {
+                        credentials: 'include',
+                        cache: 'no-store',
+                        headers: { Accept: 'text/html' },
+                        signal: controller.signal
+                    });
+                    if (!response.ok) throw new Error('HTTP ' + response.status);
+                    const html = await response.text();
+                    const container = document.createElement('div');
+                    container.innerHTML = html;
+                    if (fragment.isConnected) fragment.replaceWith(container);
+                } catch (_) {
+                    if (!fragment.isConnected) return;
+                    const link = document.createElement('a');
+                    link.href = source;
+                    link.textContent = '直接打开 Assets 列表';
+                    fragment.replaceWith(link);
+                } finally {
+                    clearTimeout(timeout);
+                }
+            };
+
+            const scan = () => {
+                for (const fragment of document.querySelectorAll('include-fragment[src*="/expanded_assets/"]')) {
+                    loadAssets(fragment);
+                }
+            };
+
+            let timer = null;
+            const schedule = () => {
+                clearTimeout(timer);
+                timer = setTimeout(scan, 5000);
+            };
+
+            document.addEventListener('DOMContentLoaded', () => {
+                schedule();
+                if (document.body) {
+                    new MutationObserver(schedule).observe(document.body, {
+                        childList: true,
+                        subtree: true,
+                        attributes: true,
+                        attributeFilter: ['open']
+                    });
+                }
+            }, { once: true });
+        })();
+        """
+
     private static let desktopViewportScript = """
         (() => {
             let timer = null;
@@ -129,6 +193,12 @@ private final class Browser: NSObject, ObservableObject, WKNavigationDelegate, W
         ))
         configuration.userContentController.addUserScript(WKUserScript(
             source: Self.desktopNavigatorScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true,
+            in: .page
+        ))
+        configuration.userContentController.addUserScript(WKUserScript(
+            source: Self.githubAssetsScript,
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true,
             in: .page
