@@ -29,9 +29,110 @@ private final class Browser: NSObject, ObservableObject, WKNavigationDelegate, W
 
     private static let desktopUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Safari/605.1.15"
 
+    private static let desktopViewportScript = """
+        (() => {
+            let timer = null;
+
+            const applyViewport = () => {
+                const head = document.head;
+                if (!head) return;
+                const landscape = window.matchMedia('(orientation: landscape)').matches;
+                const value = landscape ? 'width=1280' : 'width=1024';
+                const viewports = head.querySelectorAll('meta[name="viewport" i]');
+                if (viewports.length === 0) {
+                    const viewport = document.createElement('meta');
+                    viewport.name = 'viewport';
+                    viewport.content = value;
+                    head.appendChild(viewport);
+                    return;
+                }
+                for (const viewport of viewports) {
+                    if (viewport.content !== value) viewport.content = value;
+                }
+            };
+
+            const scheduleViewport = () => {
+                clearTimeout(timer);
+                timer = setTimeout(applyViewport, 120);
+            };
+
+            const configureHead = () => {
+                if (!document.head) return false;
+                applyViewport();
+                new MutationObserver(applyViewport).observe(document.head, {
+                    childList: true,
+                    subtree: true,
+                    attributes: true,
+                    attributeFilter: ['name', 'content']
+                });
+                return true;
+            };
+
+            if (!configureHead()) {
+                const waitForHead = new MutationObserver(() => {
+                    if (configureHead()) waitForHead.disconnect();
+                });
+                waitForHead.observe(document, { childList: true, subtree: true });
+            }
+
+            window.addEventListener('resize', scheduleViewport);
+            window.addEventListener('orientationchange', scheduleViewport);
+            window.addEventListener('pageshow', applyViewport);
+        })();
+        """
+
+    private static let desktopNavigatorScript = """
+        (() => {
+            const userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Safari/605.1.15";
+            const override = (name, value) => {
+                try {
+                    Object.defineProperty(navigator, name, {
+                        configurable: true,
+                        get: () => value
+                    });
+                } catch (_) {}
+            };
+            override('userAgent', userAgent);
+            override('appVersion', '5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Safari/605.1.15');
+            override('platform', 'MacIntel');
+            override('maxTouchPoints', 0);
+            const overrideScreen = (name, value) => {
+                try {
+                    Object.defineProperty(screen, name, {
+                        configurable: true,
+                        get: () => value
+                    });
+                } catch (_) {}
+            };
+            overrideScreen('width', 1440);
+            overrideScreen('height', 900);
+            overrideScreen('availWidth', 1440);
+            overrideScreen('availHeight', 900);
+            for (const target of [window, typeof Window === 'undefined' ? null : Window.prototype,
+                                  typeof Document === 'undefined' ? null : Document.prototype,
+                                  typeof Element === 'undefined' ? null : Element.prototype]) {
+                if (!target) continue;
+                for (const name of ['ontouchstart', 'ontouchmove', 'ontouchend', 'ontouchcancel']) {
+                    try { delete target[name]; } catch (_) {}
+                }
+            }
+        })();
+        """
+
     override init() {
         let configuration = WKWebViewConfiguration()
         configuration.defaultWebpagePreferences.preferredContentMode = .desktop
+        configuration.userContentController.addUserScript(WKUserScript(
+            source: Self.desktopViewportScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        ))
+        configuration.userContentController.addUserScript(WKUserScript(
+            source: Self.desktopNavigatorScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true,
+            in: .page
+        ))
         webView = WKWebView(frame: .zero, configuration: configuration)
         super.init()
         webView.customUserAgent = Self.desktopUserAgent
@@ -62,12 +163,30 @@ private final class Browser: NSObject, ObservableObject, WKNavigationDelegate, W
             return nil
         }
         errorMessage = nil
-        webView.load(URLRequest(url: url))
+        webView.load(Self.desktopRequest(for: url))
         return url
     }
 
     func clearError() {
         errorMessage = nil
+    }
+
+    func loadDesktopVersion() {
+        guard let currentURL = webView.url else { return }
+        var components = URLComponents(url: currentURL, resolvingAgainstBaseURL: false)
+        if let host = components?.host?.lowercased(),
+           let prefix = ["m.", "mobile.", "wap."].first(where: { host.hasPrefix($0) }) {
+            components?.host = String(host.dropFirst(prefix.count))
+        }
+        let targetURL = components?.url ?? currentURL
+        webView.load(Self.desktopRequest(for: targetURL))
+    }
+
+    private static func desktopRequest(for url: URL) -> URLRequest {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
+        request.setValue("?0", forHTTPHeaderField: "Sec-CH-UA-Mobile")
+        request.setValue("\"macOS\"", forHTTPHeaderField: "Sec-CH-UA-Platform")
+        return request
     }
 
     private static func destination(for text: String) -> URL? {
@@ -222,6 +341,9 @@ private struct BrowserView: View {
                 Spacer()
                 toolbarButton("前进", icon: "chevron.right") { browser.webView.goForward() }
                     .disabled(!browser.canGoForward)
+                Spacer()
+                toolbarButton("电脑版", icon: "desktopcomputer", action: browser.loadDesktopVersion)
+                    .disabled(browser.pageURL == nil)
                 Spacer()
                 toolbarButton("分享", icon: "square.and.arrow.up") {
                     if let url = browser.pageURL { shareItem = ShareItem(url: url) }
