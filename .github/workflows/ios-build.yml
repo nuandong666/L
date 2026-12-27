@@ -62,7 +62,7 @@ jobs:
             "$GITHUB_WORKSPACE/DesktopBrowser-simulator.zip"
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: desktop-browser-ios
           path: |
