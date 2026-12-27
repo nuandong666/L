@@ -1,0 +1,72 @@
+name: Build iOS Browser
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - DesktopBrowser/**
+      - DesktopBrowser.xcodeproj/**
+      - .github/workflows/ios-build.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Build unsigned iOS app
+        run: >-
+          xcodebuild
+          -project DesktopBrowser.xcodeproj
+          -scheme DesktopBrowser
+          -configuration Release
+          -sdk iphoneos
+          -destination 'generic/platform=iOS'
+          -derivedDataPath "$RUNNER_TEMP/derived-device"
+          CODE_SIGNING_ALLOWED=NO
+          build
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$RUNNER_TEMP/derived-device/Build/Products/Release-iphoneos/DesktopBrowser.app" "$RUNNER_TEMP/ipa/Payload/"
+          cd "$RUNNER_TEMP/ipa"
+          /usr/bin/zip -qry "$GITHUB_WORKSPACE/DesktopBrowser-unsigned.ipa" Payload
+
+      - name: Build simulator app
+        run: >-
+          xcodebuild
+          -project DesktopBrowser.xcodeproj
+          -scheme DesktopBrowser
+          -configuration Release
+          -sdk iphonesimulator
+          -destination 'generic/platform=iOS Simulator'
+          -derivedDataPath "$RUNNER_TEMP/derived-simulator"
+          CODE_SIGNING_ALLOWED=NO
+          build
+
+      - name: Package simulator app
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$RUNNER_TEMP/derived-simulator/Build/Products/Release-iphonesimulator/DesktopBrowser.app" \
+            "$GITHUB_WORKSPACE/DesktopBrowser-simulator.zip"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-browser-ios
+          path: |
+            DesktopBrowser-unsigned.ipa
+            DesktopBrowser-simulator.zip
+          if-no-files-found: error
+          retention-days: 14
