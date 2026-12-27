@@ -25,11 +25,59 @@ private final class Browser: NSObject, ObservableObject, WKNavigationDelegate, W
     private var observations: AnyCancellable?
     private let log = Logger(subsystem: "local.desktopbrowser", category: "navigation")
 
+    private static let desktopUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Safari/605.1.15"
+    private static let desktopViewportScript = """
+        (() => {
+            const desktopViewport = 'width=1280';
+            const configureHead = () => {
+                const head = document.head;
+                if (!head) return false;
+
+                const applyViewport = () => {
+                    const viewports = head.querySelectorAll('meta[name="viewport" i]');
+                    if (viewports.length === 0) {
+                        const viewport = document.createElement('meta');
+                        viewport.name = 'viewport';
+                        viewport.content = desktopViewport;
+                        head.appendChild(viewport);
+                    } else {
+                        for (const viewport of viewports) {
+                            if (viewport.content !== desktopViewport) viewport.content = desktopViewport;
+                        }
+                    }
+                };
+
+                applyViewport();
+                new MutationObserver(applyViewport).observe(head, {
+                    childList: true,
+                    subtree: true,
+                    attributes: true,
+                    attributeFilter: ['name', 'content']
+                });
+                return true;
+            };
+
+            if (!configureHead()) {
+                const waitForHead = new MutationObserver(() => {
+                    if (configureHead()) waitForHead.disconnect();
+                });
+                waitForHead.observe(document, { childList: true, subtree: true });
+            }
+        })();
+        """
+
     override init() {
         let configuration = WKWebViewConfiguration()
         configuration.defaultWebpagePreferences.preferredContentMode = .desktop
+        configuration.userContentController.addUserScript(WKUserScript(
+            source: Self.desktopViewportScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true,
+            in: .defaultClient
+        ))
         webView = WKWebView(frame: .zero, configuration: configuration)
         super.init()
+        webView.customUserAgent = Self.desktopUserAgent
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
