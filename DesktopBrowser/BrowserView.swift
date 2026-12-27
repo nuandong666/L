@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import SwiftUI
+import UIKit
 import WebKit
 import os
 
@@ -19,6 +20,7 @@ private final class Browser: NSObject, ObservableObject, WKNavigationDelegate, W
     @Published private(set) var canGoBack = false
     @Published private(set) var canGoForward = false
     @Published private(set) var isLoading = false
+    @Published private(set) var progress = 0.0
     @Published private(set) var errorMessage: String?
 
     let webView: WKWebView
@@ -26,66 +28,25 @@ private final class Browser: NSObject, ObservableObject, WKNavigationDelegate, W
     private let log = Logger(subsystem: "local.desktopbrowser", category: "navigation")
 
     private static let desktopUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Safari/605.1.15"
-    private static let desktopViewportScript = """
-        (() => {
-            const desktopViewport = 'width=1280';
-            const configureHead = () => {
-                const head = document.head;
-                if (!head) return false;
-
-                const applyViewport = () => {
-                    const viewports = head.querySelectorAll('meta[name="viewport" i]');
-                    if (viewports.length === 0) {
-                        const viewport = document.createElement('meta');
-                        viewport.name = 'viewport';
-                        viewport.content = desktopViewport;
-                        head.appendChild(viewport);
-                    } else {
-                        for (const viewport of viewports) {
-                            if (viewport.content !== desktopViewport) viewport.content = desktopViewport;
-                        }
-                    }
-                };
-
-                applyViewport();
-                new MutationObserver(applyViewport).observe(head, {
-                    childList: true,
-                    subtree: true,
-                    attributes: true,
-                    attributeFilter: ['name', 'content']
-                });
-                return true;
-            };
-
-            if (!configureHead()) {
-                const waitForHead = new MutationObserver(() => {
-                    if (configureHead()) waitForHead.disconnect();
-                });
-                waitForHead.observe(document, { childList: true, subtree: true });
-            }
-        })();
-        """
 
     override init() {
         let configuration = WKWebViewConfiguration()
         configuration.defaultWebpagePreferences.preferredContentMode = .desktop
-        configuration.userContentController.addUserScript(WKUserScript(
-            source: Self.desktopViewportScript,
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: true,
-            in: .defaultClient
-        ))
         webView = WKWebView(frame: .zero, configuration: configuration)
         super.init()
         webView.customUserAgent = Self.desktopUserAgent
+        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.scrollView.keyboardDismissMode = .interactive
         observations = Publishers.MergeMany([
             webView.publisher(for: \.url).map { _ in () }.eraseToAnyPublisher(),
             webView.publisher(for: \.canGoBack).map { _ in () }.eraseToAnyPublisher(),
             webView.publisher(for: \.canGoForward).map { _ in () }.eraseToAnyPublisher(),
-            webView.publisher(for: \.isLoading).map { _ in () }.eraseToAnyPublisher()
+            webView.publisher(for: \.isLoading).map { _ in () }.eraseToAnyPublisher(),
+            webView.publisher(for: \.estimatedProgress).map { _ in () }.eraseToAnyPublisher()
         ]).sink { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshState()
@@ -139,6 +100,14 @@ private final class Browser: NSObject, ObservableObject, WKNavigationDelegate, W
         if canGoBack != webView.canGoBack { canGoBack = webView.canGoBack }
         if canGoForward != webView.canGoForward { canGoForward = webView.canGoForward }
         if isLoading != webView.isLoading { isLoading = webView.isLoading }
+        if progress != webView.estimatedProgress { progress = webView.estimatedProgress }
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 preferences: WKWebpagePreferences,
+                 decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
+        preferences.preferredContentMode = .desktop
+        decisionHandler(.allow, preferences)
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation?) {
@@ -175,15 +144,21 @@ private final class Browser: NSObject, ObservableObject, WKNavigationDelegate, W
     }
 }
 
+private struct ShareItem: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
 @MainActor
 private struct BrowserView: View {
     @StateObject private var browser = Browser()
     @State private var address = ""
+    @State private var shareItem: ShareItem?
     @FocusState private var editingAddress: Bool
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 6) {
                 TextField("输入网址或搜索词", text: $address)
                     .textContentType(.URL)
                     .keyboardType(.webSearch)
@@ -193,29 +168,47 @@ private struct BrowserView: View {
                     .focused($editingAddress)
                     .onSubmit(openAddress)
                     .textFieldStyle(.roundedBorder)
-                Button(action: openAddress) {
-                    Image(systemName: "arrow.right.circle.fill")
-                        .frame(minWidth: 44, minHeight: 44)
+                    .toolbar {
+                        ToolbarItemGroup(placement: .keyboard) {
+                            Button("取消", action: cancelEditing)
+                            Spacer()
+                            Button("前往", action: openAddress)
+                                .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+                if browser.isLoading {
+                    iconButton("停止", icon: "xmark") { browser.webView.stopLoading() }
+                } else {
+                    iconButton("刷新", icon: "arrow.clockwise") { browser.webView.reload() }
+                        .disabled(browser.pageURL == nil)
                 }
-                .accessibilityLabel("前往")
-                .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            .padding(.horizontal, 12)
-            Divider()
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            if browser.isLoading {
+                ProgressView(value: browser.progress)
+                    .progressViewStyle(.linear)
+                    .tint(.accentColor)
+                    .scaleEffect(x: 1, y: 0.5)
+            } else {
+                Divider()
+            }
             if let error = browser.errorMessage {
-                HStack {
+                HStack(spacing: 12) {
                     Text(error).font(.footnote)
                     Spacer()
                     Button("关闭", action: browser.clearError)
                 }
-                .padding(12)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
             }
             ZStack {
                 WebPage(webView: browser.webView)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 if browser.pageURL == nil, !browser.isLoading {
                     VStack(spacing: 8) {
                         Text("桌面浏览器").font(.title2.bold())
-                        Text("默认请求桌面版网站").foregroundStyle(.secondary)
+                        Text("默认使用电脑网站布局").foregroundStyle(.secondary)
                     }
                     .multilineTextAlignment(.center)
                     .padding()
@@ -230,17 +223,19 @@ private struct BrowserView: View {
                 toolbarButton("前进", icon: "chevron.right") { browser.webView.goForward() }
                     .disabled(!browser.canGoForward)
                 Spacer()
-                if browser.isLoading {
-                    toolbarButton("停止", icon: "xmark") { browser.webView.stopLoading() }
-                } else {
-                    toolbarButton("刷新", icon: "arrow.clockwise") { browser.webView.reload() }
-                        .disabled(browser.pageURL == nil)
+                toolbarButton("分享", icon: "square.and.arrow.up") {
+                    if let url = browser.pageURL { shareItem = ShareItem(url: url) }
                 }
+                .disabled(browser.pageURL == nil)
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, 24)
         }
+        .ignoresSafeArea(.keyboard)
         .onChange(of: browser.pageURL) { url in
             if !editingAddress, let url { address = url.absoluteString }
+        }
+        .sheet(item: $shareItem) { item in
+            ActivityView(items: [item.url])
         }
     }
 
@@ -250,13 +245,37 @@ private struct BrowserView: View {
         editingAddress = false
     }
 
-    private func toolbarButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+    private func cancelEditing() {
+        address = browser.pageURL?.absoluteString ?? ""
+        editingAddress = false
+    }
+
+    private func iconButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .frame(minWidth: 44, minHeight: 44)
+                .frame(width: 36, height: 36)
         }
         .accessibilityLabel(title)
     }
+
+    private func toolbarButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .frame(minWidth: 44, minHeight: 40)
+        }
+        .accessibilityLabel(title)
+    }
+}
+
+@MainActor
+private struct ActivityView: UIViewControllerRepresentable {
+    let items: [URL]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
 @MainActor
