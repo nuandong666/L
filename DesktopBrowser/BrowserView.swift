@@ -714,49 +714,14 @@ private struct BrowserView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            VStack(spacing: 0) {
-                ZStack {
-                    ZStack {
-                        WebPage(webView: selected.webView)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        if selected.pageURL == nil, !selected.isLoading {
-                            VStack(spacing: 8) {
-                                Text("桌面浏览器").font(.title2.bold())
-                                Text("默认使用电脑网站布局").foregroundStyle(.secondary)
-                            }
-                            .multilineTextAlignment(.center)
-                            .padding()
-                            .allowsHitTesting(false)
-                        }
-                    }
+            ZStack {
+                tabColumn(isLandscape: geometry.size.width > geometry.size.height, geometry: geometry)
                     .id(selected.id)
                     .transition(tabTransition)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipped()
-                .animation(tabTransitionAnimation, value: store.selectedTabID)
-                if let error = selected.errorMessage {
-                    HStack(spacing: 12) {
-                        Text(error).font(.footnote)
-                        Spacer()
-                        Button("关闭", action: selected.clearError)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                }
-                if selected.isLoading {
-                    ProgressView(value: selected.progress)
-                        .progressViewStyle(.linear)
-                        .tint(.accentColor)
-                        .scaleEffect(x: 1, y: 0.5)
-                } else {
-                    Divider()
-                }
-                bottomControls(isLandscape: geometry.size.width > geometry.size.height)
-                    .padding(.bottom, keyboardOverlap(in: geometry))
-                    .animation(.easeOut(duration: 0.22), value: keyboardTop)
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
+            .clipped()
+            .animation(tabTransitionAnimation, value: store.selectedTabID)
             .overlay(alignment: .top) {
                 if let addressSwipeToast {
                     Text(addressSwipeToast)
@@ -799,15 +764,54 @@ private struct BrowserView: View {
         }
     }
 
+    private func tabColumn(isLandscape: Bool, geometry: GeometryProxy) -> some View {
+        VStack(spacing: 0) {
+            ZStack {
+                WebPage(webView: selected.webView)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if selected.pageURL == nil, !selected.isLoading {
+                    VStack(spacing: 8) {
+                        Text("桌面浏览器").font(.title2.bold())
+                        Text("默认使用电脑网站布局").foregroundStyle(.secondary)
+                    }
+                    .multilineTextAlignment(.center)
+                    .padding()
+                    .allowsHitTesting(false)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
+            if let error = selected.errorMessage {
+                HStack(spacing: 12) {
+                    Text(error).font(.footnote)
+                    Spacer()
+                    Button("关闭", action: selected.clearError)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+            }
+            if selected.isLoading {
+                ProgressView(value: selected.progress)
+                    .progressViewStyle(.linear)
+                    .tint(.accentColor)
+                    .scaleEffect(x: 1, y: 0.5)
+            } else {
+                Divider()
+            }
+            bottomControls(isLandscape: isLandscape)
+                .padding(.bottom, keyboardOverlap(in: geometry))
+                .animation(.easeOut(duration: 0.22), value: keyboardTop)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
     private var tabTransition: AnyTransition {
         if reduceMotion {
             return .opacity
         }
         return .asymmetric(
-            insertion: .move(edge: store.transitionDirection == .forward ? .trailing : .leading)
-                .combined(with: .opacity),
+            insertion: .move(edge: store.transitionDirection == .forward ? .trailing : .leading),
             removal: .move(edge: store.transitionDirection == .forward ? .leading : .trailing)
-                .combined(with: .opacity)
         )
     }
 
