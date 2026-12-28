@@ -102,10 +102,51 @@ private final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavi
     private static let desktopViewportScript = """
         (() => {
             let timer = null;
+            const tapStyleId = '__desktop_tap_style';
+
+            const ensureTapStyle = () => {
+                if (document.head.querySelector('#' + tapStyleId)) return;
+                const style = document.createElement('style');
+                style.id = tapStyleId;
+                style.textContent = '*, *::before, *::after { touch-action: manipulation; }';
+                document.head.appendChild(style);
+            };
+
+            const nonTextInputTypes = ['button', 'submit', 'reset', 'checkbox', 'radio', 'range', 'color', 'file', 'image'];
+            const originalFonts = new WeakMap();
+
+            document.addEventListener('focusin', (event) => {
+                const target = event.target;
+                if (!target || typeof target.matches !== 'function') return;
+                if (!target.matches('input, textarea, select')) return;
+                const type = typeof target.type === 'string' ? target.type.toLowerCase() : '';
+                if (nonTextInputTypes.includes(type)) return;
+                let size = 0;
+                try {
+                    size = parseFloat(window.getComputedStyle(target).fontSize) || 0;
+                } catch (_) {}
+                if (size > 0 && size < 16) {
+                    originalFonts.set(target, target.style.fontSize);
+                    target.style.setProperty('font-size', '16px', 'important');
+                }
+            }, true);
+
+            document.addEventListener('focusout', (event) => {
+                const target = event.target;
+                if (!target || !originalFonts.has(target)) return;
+                const previous = originalFonts.get(target);
+                if (previous) {
+                    target.style.setProperty('font-size', previous);
+                } else {
+                    target.style.removeProperty('font-size');
+                }
+                originalFonts.delete(target);
+            }, true);
 
             const applyViewport = () => {
                 const head = document.head;
                 if (!head) return;
+                ensureTapStyle();
                 const landscape = window.matchMedia('(orientation: landscape)').matches;
                 const value = landscape ? 'width=1280' : 'width=1024';
                 const viewports = head.querySelectorAll('meta[name="viewport" i]');
