@@ -453,6 +453,7 @@ private final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavi
 private final class BrowserStore: ObservableObject {
     @Published private(set) var tabs: [BrowserTab]
     @Published private(set) var selectedTabID: UUID
+    @Published private(set) var transitionDirection: TabTransitionDirection = .forward
     private var observations: [UUID: AnyCancellable] = [:]
 
     init() {
@@ -467,7 +468,22 @@ private final class BrowserStore: ObservableObject {
     }
 
     func select(_ tab: BrowserTab) {
+        guard let currentIndex = tabs.firstIndex(where: { $0.id == selectedTabID }),
+              let targetIndex = tabs.firstIndex(where: { $0.id == tab.id }),
+              currentIndex != targetIndex else { return }
+        transitionDirection = targetIndex > currentIndex ? .forward : .backward
         selectedTabID = tab.id
+    }
+
+    @discardableResult
+    func selectAdjacentTab(offset: Int) -> Bool {
+        guard offset != 0,
+              let currentIndex = tabs.firstIndex(where: { $0.id == selectedTabID }) else { return false }
+        let targetIndex = currentIndex + offset
+        guard tabs.indices.contains(targetIndex) else { return false }
+        transitionDirection = offset > 0 ? .forward : .backward
+        selectedTabID = tabs[targetIndex].id
+        return true
     }
 
     func addTab() {
@@ -475,6 +491,7 @@ private final class BrowserStore: ObservableObject {
     }
 
     private func insert(_ tab: BrowserTab) {
+        transitionDirection = .forward
         tabs.append(tab)
         observe(tab)
         selectedTabID = tab.id
@@ -493,6 +510,7 @@ private final class BrowserStore: ObservableObject {
         }
         tabs.remove(at: index)
         if selectedTabID == tab.id {
+            transitionDirection = index < tabs.count ? .forward : .backward
             selectedTabID = tabs[min(index, tabs.count - 1)].id
         }
     }
@@ -521,6 +539,11 @@ private final class BrowserStore: ObservableObject {
     }
 }
 
+private enum TabTransitionDirection {
+    case forward
+    case backward
+}
+
 private enum BrowserSheet: Identifiable {
     case share(URL)
     case tabs
@@ -538,7 +561,10 @@ private struct BrowserView: View {
     @StateObject private var store = BrowserStore()
     @State private var address = ""
     @State private var activeSheet: BrowserSheet?
+    @State private var addressSwipeToast: String?
+    @State private var addressSwipeToastTask: Task<Void, Never>?
     @FocusState private var editingAddress: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var selected: BrowserTab { store.selectedTab }
 
@@ -546,19 +572,25 @@ private struct BrowserView: View {
         GeometryReader { geometry in
             VStack(spacing: 0) {
                 ZStack {
-                    WebPage(webView: selected.webView)
-                        .id(selected.id)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    if selected.pageURL == nil, !selected.isLoading {
-                        VStack(spacing: 8) {
-                            Text("桌面浏览器").font(.title2.bold())
-                            Text("默认使用电脑网站布局").foregroundStyle(.secondary)
+                    ZStack {
+                        WebPage(webView: selected.webView)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        if selected.pageURL == nil, !selected.isLoading {
+                            VStack(spacing: 8) {
+                                Text("桌面浏览器").font(.title2.bold())
+                                Text("默认使用电脑网站布局").foregroundStyle(.secondary)
+                            }
+                            .multilineTextAlignment(.center)
+                            .padding()
+                            .allowsHitTesting(false)
                         }
-                        .multilineTextAlignment(.center)
-                        .padding()
-                        .allowsHitTesting(false)
                     }
+                    .id(selected.id)
+                    .transition(tabTransition)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+                .animation(tabTransitionAnimation, value: store.selectedTabID)
                 if let error = selected.errorMessage {
                     HStack(spacing: 12) {
                         Text(error).font(.footnote)
@@ -580,12 +612,29 @@ private struct BrowserView: View {
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
             .ignoresSafeArea(.keyboard, edges: editingAddress ? [] : .bottom)
+            .overlay(alignment: .top) {
+                if let addressSwipeToast {
+                    Text(addressSwipeToast)
+                        .font(.footnote.weight(.medium))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Capsule().fill(Color.black.opacity(0.72)))
+                        .padding(.top, 10)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                        .allowsHitTesting(false)
+                }
+            }
+            .animation(.easeOut(duration: 0.18), value: addressSwipeToast)
         }
         .onChange(of: store.selectedTabID) { _ in
             syncAddress(force: true)
         }
         .onChange(of: store.selectedTab.pageURL) { _ in
             syncAddress(force: false)
+        }
+        .onDisappear {
+            addressSwipeToastTask?.cancel()
         }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
@@ -597,12 +646,26 @@ private struct BrowserView: View {
         }
     }
 
+    private var tabTransition: AnyTransition {
+        if reduceMotion {
+            return .opacity
+        }
+        return .asymmetric(
+            insertion: .move(edge: store.transitionDirection == .forward ? .trailing : .leading)
+                .combined(with: .opacity),
+            removal: .move(edge: store.transitionDirection == .forward ? .leading : .trailing)
+                .combined(with: .opacity)
+        )
+    }
+
+    private var tabTransitionAnimation: Animation? {
+        reduceMotion ? .easeOut(duration: 0.16) : .spring(response: 0.38, dampingFraction: 0.86)
+    }
+
     @ViewBuilder
     private func bottomControls(isLandscape: Bool) -> some View {
         if isLandscape {
             HStack(spacing: 2) {
-                backButton
-                forwardButton
                 addressField
                 reloadButton
                 desktopButton
@@ -615,8 +678,6 @@ private struct BrowserView: View {
         } else {
             VStack(spacing: 0) {
                 HStack(spacing: 4) {
-                    backButton
-                    forwardButton
                     addressField
                     reloadButton
                 }
@@ -647,6 +708,10 @@ private struct BrowserView: View {
             .onSubmit(openAddress)
             .textFieldStyle(.roundedBorder)
             .layoutPriority(1)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 24, coordinateSpace: .local)
+                    .onEnded(handleAddressSwipe)
+            )
             .toolbar {
                 ToolbarItemGroup(placement: .keyboard) {
                     Button("取消", action: cancelEditing)
@@ -655,16 +720,6 @@ private struct BrowserView: View {
                         .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
-    }
-
-    private var backButton: some View {
-        browserButton("后退", icon: "chevron.left") { selected.webView.goBack() }
-            .disabled(!selected.canGoBack)
-    }
-
-    private var forwardButton: some View {
-        browserButton("前进", icon: "chevron.right") { selected.webView.goForward() }
-            .disabled(!selected.canGoForward)
     }
 
     private var reloadButton: some View {
@@ -745,6 +800,29 @@ private struct BrowserView: View {
         guard force || !editingAddress else { return }
         if force { editingAddress = false }
         address = selected.pageURL?.absoluteString ?? ""
+    }
+
+    private func handleAddressSwipe(_ value: DragGesture.Value) {
+        guard !editingAddress else { return }
+        let horizontal = value.translation.width
+        let vertical = value.translation.height
+        guard abs(horizontal) > 48, abs(horizontal) > abs(vertical) * 1.35 else { return }
+        let offset = horizontal < 0 ? 1 : -1
+        if store.selectAdjacentTab(offset: offset) {
+            showAddressSwipeToast(offset > 0 ? "下一标签页" : "上一标签页")
+        } else {
+            showAddressSwipeToast(offset > 0 ? "已是最后一个标签页" : "已是第一个标签页")
+        }
+    }
+
+    private func showAddressSwipeToast(_ message: String) {
+        addressSwipeToastTask?.cancel()
+        addressSwipeToast = message
+        addressSwipeToastTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            guard !Task.isCancelled else { return }
+            addressSwipeToast = nil
+        }
     }
 }
 
