@@ -21,6 +21,8 @@ private final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavi
     @Published private(set) var pageURL: URL?
     @Published private(set) var canGoBack = false
     @Published private(set) var canGoForward = false
+    @Published private(set) var previousURL: URL?
+    @Published private(set) var nextURL: URL?
     @Published private(set) var isLoading = false
     @Published private(set) var progress = 0.0
     @Published private(set) var errorMessage: String?
@@ -385,6 +387,10 @@ private final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavi
         if pageURL != webView.url { pageURL = webView.url }
         if canGoBack != webView.canGoBack { canGoBack = webView.canGoBack }
         if canGoForward != webView.canGoForward { canGoForward = webView.canGoForward }
+        let back = webView.backForwardList.backItem?.url
+        if previousURL != back { previousURL = back }
+        let forward = webView.backForwardList.forwardItem?.url
+        if nextURL != forward { nextURL = forward }
         if isLoading != webView.isLoading { isLoading = webView.isLoading }
         if progress != webView.estimatedProgress { progress = webView.estimatedProgress }
         let rawTitle = (webView.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -654,6 +660,7 @@ private enum BrowserSheet: Identifiable {
 private struct BrowserView: View {
     @StateObject private var store = BrowserStore()
     @State private var address = ""
+    @State private var addressDragOffset: CGFloat = 0
     @State private var activeSheet: BrowserSheet?
     @State private var addressSwipeToast: String?
     @State private var addressSwipeToastTask: Task<Void, Never>?
@@ -802,28 +809,96 @@ private struct BrowserView: View {
     }
 
     private var addressField: some View {
-        AddressTextField(
-            text: $address,
-            focus: Binding(
-                get: { editingAddress },
-                set: { editingAddress = $0 }
-            ),
-            placeholder: "搜索或输入网址",
-            onSubmit: openAddress
-        )
+        ZStack {
+            if let previousURL = selected.previousURL, !editingAddress {
+                historyPreview(url: previousURL, alignment: .leading)
+                    .padding(.leading, 8)
+            }
+            if let nextURL = selected.nextURL, !editingAddress {
+                historyPreview(url: nextURL, alignment: .trailing)
+                    .padding(.trailing, 8)
+            }
+            AddressTextField(
+                text: $address,
+                focus: Binding(
+                    get: { editingAddress },
+                    set: { editingAddress = $0 }
+                ),
+                placeholder: "搜索或输入网址",
+                onSubmit: openAddress
+            )
+            .frame(height: 38)
+            .padding(.horizontal, historyPreviewInset)
+            .background(Color(.systemBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .offset(x: addressDragOffset)
+        }
         .frame(maxWidth: .infinity)
+        .frame(height: 40)
+        .background(Color(.secondarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Color.secondary.opacity(0.28), lineWidth: 1)
+        }
         .layoutPriority(1)
         .simultaneousGesture(
             DragGesture(minimumDistance: 24, coordinateSpace: .local)
-                .onEnded(handleAddressSwipe)
+                .onChanged { value in
+                    guard !editingAddress else { return }
+                    let horizontal = value.translation.width
+                    guard abs(horizontal) > abs(value.translation.height) else { return }
+                    let available = horizontal < 0 ? selected.canGoForward || selected.nextURL != nil : selected.canGoBack || selected.previousURL != nil
+                    guard available else { return }
+                    addressDragOffset = max(-28, min(28, horizontal * 0.18))
+                }
+                .onEnded { value in
+                    withAnimation(.easeOut(duration: 0.18)) { addressDragOffset = 0 }
+                    handleAddressSwipe(value)
+                }
         )
         .toolbar {
             ToolbarItemGroup(placement: .keyboard) {
                 Button("取消", action: cancelEditing)
                 Spacer()
+                Button("收起键盘", action: dismissAddressKeyboard)
+                Spacer()
                 Button("前往", action: openAddress)
                     .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
+        }
+    }
+
+    private var historyPreviewInset: CGFloat {
+        if editingAddress { return 0 }
+        switch (selected.previousURL != nil, selected.nextURL != nil) {
+        case (true, true): return 58
+        case (true, false), (false, true): return 34
+        case (false, false): return 0
+        }
+    }
+
+    private func historyPreview(url: URL, alignment: Alignment) -> some View {
+        let text = url.host.map { $0 + (url.path == "/" ? "" : url.path) } ?? url.absoluteString
+        return Button { navigateHistory(url: url) } label: {
+            Text(text)
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+                .frame(maxWidth: 44, alignment: alignment == .leading ? .leading : .trailing)
+                .clipped()
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity, alignment: alignment)
+        .accessibilityLabel(alignment == .leading ? "上一页" : "下一页")
+    }
+
+    private func navigateHistory(url: URL) {
+        if url == selected.webView.backForwardList.backItem?.url {
+            selected.webView.goBack()
+        } else if url == selected.webView.backForwardList.forwardItem?.url {
+            selected.webView.goForward()
         }
     }
 
@@ -901,6 +976,11 @@ private struct BrowserView: View {
         editingAddress = false
     }
 
+    private func dismissAddressKeyboard() {
+        editingAddress = false
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+
     private func syncAddress(force: Bool) {
         guard force || !editingAddress else { return }
         if force { editingAddress = false }
@@ -912,11 +992,17 @@ private struct BrowserView: View {
         let horizontal = value.translation.width
         let vertical = value.translation.height
         guard abs(horizontal) > 48, abs(horizontal) > abs(vertical) * 1.35 else { return }
-        let offset = horizontal < 0 ? 1 : -1
-        if store.selectAdjacentTab(offset: offset) {
-            showAddressSwipeToast(offset > 0 ? "下一标签页" : "上一标签页")
+        if horizontal < 0, selected.canGoForward {
+            selected.webView.goForward()
+        } else if horizontal > 0, selected.canGoBack {
+            selected.webView.goBack()
         } else {
-            showAddressSwipeToast(offset > 0 ? "已是最后一个标签页" : "已是第一个标签页")
+            let offset = horizontal < 0 ? 1 : -1
+            if store.selectAdjacentTab(offset: offset) {
+                showAddressSwipeToast(offset > 0 ? "下一标签页" : "上一标签页")
+            } else {
+                showAddressSwipeToast(offset > 0 ? "已是最后一个标签页" : "已是第一个标签页")
+            }
         }
     }
 
@@ -1053,7 +1139,10 @@ private struct AddressTextField: UIViewRepresentable {
     func makeUIView(context: Context) -> UITextField {
         let field = UITextField()
         field.delegate = context.coordinator
-        field.borderStyle = .roundedRect
+        field.borderStyle = .none
+        field.backgroundColor = .clear
+        field.layer.cornerRadius = 9
+        field.layer.masksToBounds = true
         field.clearButtonMode = .whileEditing
         field.returnKeyType = .go
         field.keyboardType = .webSearch
@@ -1071,6 +1160,15 @@ private struct AddressTextField: UIViewRepresentable {
         context.coordinator.parent = self
         if field.text != text {
             field.text = text
+        }
+        if focus != field.isFirstResponder {
+            DispatchQueue.main.async {
+                if focus {
+                    field.becomeFirstResponder()
+                } else {
+                    field.resignFirstResponder()
+                }
+            }
         }
     }
 
@@ -1093,7 +1191,9 @@ private struct AddressTextField: UIViewRepresentable {
         }
 
         func textFieldDidEndEditing(_ textField: UITextField) {
-            if parent.focus { parent.focus = false }
+            DispatchQueue.main.async {
+                if self.parent.focus { self.parent.focus = false }
+            }
         }
 
         func textFieldShouldReturn(_ textField: UITextField) -> Bool {
