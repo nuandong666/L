@@ -15,7 +15,9 @@ struct DesktopBrowserApp: App {
 }
 
 @MainActor
-private final class Browser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
+private final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate, WKUIDelegate {
+    let id = UUID()
+    @Published private(set) var pageTitle = "新标签页"
     @Published private(set) var pageURL: URL?
     @Published private(set) var canGoBack = false
     @Published private(set) var canGoForward = false
@@ -24,6 +26,8 @@ private final class Browser: NSObject, ObservableObject, WKNavigationDelegate, W
     @Published private(set) var errorMessage: String?
 
     let webView: WKWebView
+    var openPopup: (@MainActor (WKWebViewConfiguration) -> WKWebView?)?
+    var closePopup: (@MainActor () -> Void)?
     private var observations: AnyCancellable?
     private let log = Logger(subsystem: "local.desktopbrowser", category: "navigation")
 
@@ -159,7 +163,6 @@ private final class Browser: NSObject, ObservableObject, WKNavigationDelegate, W
             override('userAgent', userAgent);
             override('appVersion', '5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Safari/605.1.15');
             override('platform', 'MacIntel');
-            override('maxTouchPoints', 0);
             const overrideScreen = (name, value) => {
                 try {
                     Object.defineProperty(screen, name, {
@@ -172,18 +175,70 @@ private final class Browser: NSObject, ObservableObject, WKNavigationDelegate, W
             overrideScreen('height', 900);
             overrideScreen('availWidth', 1440);
             overrideScreen('availHeight', 900);
-            for (const target of [window, typeof Window === 'undefined' ? null : Window.prototype,
-                                  typeof Document === 'undefined' ? null : Document.prototype,
-                                  typeof Element === 'undefined' ? null : Element.prototype]) {
-                if (!target) continue;
-                for (const name of ['ontouchstart', 'ontouchmove', 'ontouchend', 'ontouchcancel']) {
-                    try { delete target[name]; } catch (_) {}
-                }
-            }
         })();
         """
 
-    override init() {
+    private static let githubFileTreeScript = """
+        (() => {
+            if (location.hostname !== 'github.com') return;
+
+            const selector = 'button[aria-controls="repos-file-tree"], button[data-testid="expand-file-tree-button-mobile"]';
+            const buttonFor = target => target instanceof Element ? target.closest(selector) : null;
+            let tap = null;
+            let pending = null;
+
+            const cancelPending = () => {
+                if (!pending) return;
+                clearTimeout(pending.timer);
+                pending = null;
+            };
+
+            document.addEventListener('touchstart', event => {
+                cancelPending();
+                tap = null;
+                if (event.touches.length !== 1) return;
+                const button = buttonFor(event.target);
+                if (!button || button.disabled) return;
+                const touch = event.changedTouches[0];
+                tap = { button, id: touch.identifier, x: touch.clientX, y: touch.clientY, time: event.timeStamp };
+            }, { capture: true, passive: true });
+
+            document.addEventListener('touchmove', event => {
+                if (!tap) return;
+                const touch = event.changedTouches[0];
+                if (touch.identifier !== tap.id || Math.hypot(touch.clientX - tap.x, touch.clientY - tap.y) > 10) tap = null;
+            }, { capture: true, passive: true });
+
+            document.addEventListener('touchcancel', () => {
+                tap = null;
+                cancelPending();
+            }, { capture: true, passive: true });
+
+            document.addEventListener('touchend', event => {
+                const ended = tap;
+                tap = null;
+                if (!ended || event.touches.length || event.timeStamp - ended.time > 500) return;
+                const touch = event.changedTouches[0];
+                if (touch.identifier !== ended.id || Math.hypot(touch.clientX - ended.x, touch.clientY - ended.y) > 10) return;
+                const { button } = ended;
+                if (buttonFor(document.elementFromPoint(touch.clientX, touch.clientY)) !== button) return;
+                const expanded = button.getAttribute('aria-expanded');
+
+                // Let WebKit deliver the native click first, including its legacy tap delay.
+                pending = { button, timer: setTimeout(() => {
+                    pending = null;
+                    if (!event.defaultPrevented && button.isConnected && !button.disabled && button.getClientRects().length &&
+                        button.getAttribute('aria-expanded') === expanded) button.click();
+                }, 400) };
+            }, { capture: true, passive: true });
+
+            document.addEventListener('click', event => {
+                if (pending && buttonFor(event.target) === pending.button) cancelPending();
+            }, true);
+        })();
+        """
+
+    private static func desktopConfiguration() -> WKWebViewConfiguration {
         let configuration = WKWebViewConfiguration()
         configuration.defaultWebpagePreferences.preferredContentMode = .desktop
         configuration.userContentController.addUserScript(WKUserScript(
@@ -203,7 +258,17 @@ private final class Browser: NSObject, ObservableObject, WKNavigationDelegate, W
             forMainFrameOnly: true,
             in: .page
         ))
-        webView = WKWebView(frame: .zero, configuration: configuration)
+        configuration.userContentController.addUserScript(WKUserScript(
+            source: Self.githubFileTreeScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true,
+            in: .defaultClient
+        ))
+        return configuration
+    }
+
+    init(configuration: WKWebViewConfiguration? = nil) {
+        webView = WKWebView(frame: .zero, configuration: configuration ?? Self.desktopConfiguration())
         super.init()
         webView.customUserAgent = Self.desktopUserAgent
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -217,7 +282,8 @@ private final class Browser: NSObject, ObservableObject, WKNavigationDelegate, W
             webView.publisher(for: \.canGoBack).map { _ in () }.eraseToAnyPublisher(),
             webView.publisher(for: \.canGoForward).map { _ in () }.eraseToAnyPublisher(),
             webView.publisher(for: \.isLoading).map { _ in () }.eraseToAnyPublisher(),
-            webView.publisher(for: \.estimatedProgress).map { _ in () }.eraseToAnyPublisher()
+            webView.publisher(for: \.estimatedProgress).map { _ in () }.eraseToAnyPublisher(),
+            webView.publisher(for: \.title).map { _ in () }.eraseToAnyPublisher()
         ]).sink { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshState()
@@ -270,8 +336,8 @@ private final class Browser: NSObject, ObservableObject, WKNavigationDelegate, W
         if !text.contains(where: \.isWhitespace), leading.contains(":") { return nil }
         var search = URLComponents()
         search.scheme = "https"
-        search.host = "duckduckgo.com"
-        search.path = "/"
+        search.host = "www.google.com"
+        search.path = "/search"
         search.queryItems = [URLQueryItem(name: "q", value: text)]
         search.percentEncodedQuery = search.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
         return search.url
@@ -290,6 +356,9 @@ private final class Browser: NSObject, ObservableObject, WKNavigationDelegate, W
         if canGoForward != webView.canGoForward { canGoForward = webView.canGoForward }
         if isLoading != webView.isLoading { isLoading = webView.isLoading }
         if progress != webView.estimatedProgress { progress = webView.estimatedProgress }
+        let rawTitle = (webView.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextTitle = rawTitle.isEmpty ? (webView.url?.host ?? "新标签页") : rawTitle
+        if pageTitle != nextTitle { pageTitle = nextTitle }
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
@@ -318,11 +387,58 @@ private final class Browser: NSObject, ObservableObject, WKNavigationDelegate, W
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if navigationAction.targetFrame == nil,
-           let scheme = navigationAction.request.url?.scheme?.lowercased(), scheme == "https" || scheme == "http" {
-            webView.load(navigationAction.request)
+        guard navigationAction.targetFrame == nil else { return nil }
+        if let url = navigationAction.request.url, url.absoluteString != "about:blank" {
+            guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else { return nil }
         }
-        return nil
+        return openPopup?(configuration)
+    }
+
+    func webViewDidClose(_ webView: WKWebView) {
+        closePopup?()
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor @Sendable () -> Void) {
+        let dialog = webDialog(message, from: frame)
+        dialog.addAction(UIAlertAction(title: "确定", style: .default) { _ in completionHandler() })
+        if !presentWebDialog(dialog) { completionHandler() }
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor @Sendable (Bool) -> Void) {
+        let dialog = webDialog(message, from: frame)
+        dialog.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(false) })
+        dialog.addAction(UIAlertAction(title: "确定", style: .default) { _ in completionHandler(true) })
+        if !presentWebDialog(dialog) { completionHandler(false) }
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String,
+                 defaultText: String?, initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping @MainActor @Sendable (String?) -> Void) {
+        let dialog = webDialog(prompt, from: frame)
+        dialog.addTextField { $0.text = defaultText }
+        dialog.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(nil) })
+        dialog.addAction(UIAlertAction(title: "确定", style: .default) { [weak dialog] _ in
+            completionHandler(dialog?.textFields?.first?.text ?? "")
+        })
+        if !presentWebDialog(dialog) { completionHandler(nil) }
+    }
+
+    private func webDialog(_ message: String, from frame: WKFrameInfo) -> UIAlertController {
+        let host = frame.securityOrigin.host
+        let title = host.isEmpty ? "网页消息" : "网页消息 · \(host)"
+        return UIAlertController(title: title, message: message, preferredStyle: .alert)
+    }
+
+    private func presentWebDialog(_ dialog: UIAlertController) -> Bool {
+        guard let window = webView.window,
+              window.windowScene?.activationState == .foregroundActive,
+              let presenter = window.rootViewController,
+              presenter.presentedViewController == nil,
+              !presenter.isBeingDismissed else { return false }
+        presenter.present(dialog, animated: true)
+        return true
     }
 
     private func show(_ error: Error) {
@@ -333,129 +449,386 @@ private final class Browser: NSObject, ObservableObject, WKNavigationDelegate, W
     }
 }
 
-private struct ShareItem: Identifiable {
-    let id = UUID()
-    let url: URL
+@MainActor
+private final class BrowserStore: ObservableObject {
+    @Published private(set) var tabs: [BrowserTab]
+    @Published private(set) var selectedTabID: UUID
+    private var observations: [UUID: AnyCancellable] = [:]
+
+    init() {
+        let firstTab = BrowserTab()
+        tabs = [firstTab]
+        selectedTabID = firstTab.id
+        observe(firstTab)
+    }
+
+    var selectedTab: BrowserTab {
+        tabs.first(where: { $0.id == selectedTabID }) ?? tabs[0]
+    }
+
+    func select(_ tab: BrowserTab) {
+        selectedTabID = tab.id
+    }
+
+    func addTab() {
+        insert(BrowserTab())
+    }
+
+    private func insert(_ tab: BrowserTab) {
+        tabs.append(tab)
+        observe(tab)
+        selectedTabID = tab.id
+    }
+
+    func close(_ tab: BrowserTab) {
+        guard let index = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
+        observations.removeValue(forKey: tab.id)
+        tab.webView.stopLoading()
+        if tabs.count == 1 {
+            let replacement = BrowserTab()
+            tabs = [replacement]
+            selectedTabID = replacement.id
+            observe(replacement)
+            return
+        }
+        tabs.remove(at: index)
+        if selectedTabID == tab.id {
+            selectedTabID = tabs[min(index, tabs.count - 1)].id
+        }
+    }
+
+    private func observe(_ tab: BrowserTab) {
+        let openerID = tab.id
+        tab.openPopup = { [weak self] configuration in
+            guard let self, self.selectedTabID == openerID else { return nil }
+            let popup = BrowserTab(configuration: configuration)
+            popup.closePopup = { [weak self, weak popup] in
+                guard let self, let popup else { return }
+                let wasSelected = self.selectedTabID == popup.id
+                self.close(popup)
+                if wasSelected, self.tabs.contains(where: { $0.id == openerID }) {
+                    self.selectedTabID = openerID
+                }
+            }
+            self.insert(popup)
+            return popup.webView
+        }
+        observations[tab.id] = tab.objectWillChange.sink { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.objectWillChange.send()
+            }
+        }
+    }
+}
+
+private enum BrowserSheet: Identifiable {
+    case share(URL)
+    case tabs
+
+    var id: String {
+        switch self {
+        case .share(let url): return "share-\(url.absoluteString)"
+        case .tabs: return "tabs"
+        }
+    }
 }
 
 @MainActor
 private struct BrowserView: View {
-    @StateObject private var browser = Browser()
+    @StateObject private var store = BrowserStore()
     @State private var address = ""
-    @State private var shareItem: ShareItem?
+    @State private var activeSheet: BrowserSheet?
     @FocusState private var editingAddress: Bool
 
+    private var selected: BrowserTab { store.selectedTab }
+
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                TextField("输入网址或搜索词", text: $address)
-                    .textContentType(.URL)
-                    .keyboardType(.webSearch)
-                    .textInputAutocapitalization(.never)
-                    .disableAutocorrection(true)
-                    .submitLabel(.go)
-                    .focused($editingAddress)
-                    .onSubmit(openAddress)
-                    .textFieldStyle(.roundedBorder)
-                    .toolbar {
-                        ToolbarItemGroup(placement: .keyboard) {
-                            Button("取消", action: cancelEditing)
-                            Spacer()
-                            Button("前往", action: openAddress)
-                                .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        GeometryReader { geometry in
+            VStack(spacing: 0) {
+                ZStack {
+                    WebPage(webView: selected.webView)
+                        .id(selected.id)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if selected.pageURL == nil, !selected.isLoading {
+                        VStack(spacing: 8) {
+                            Text("桌面浏览器").font(.title2.bold())
+                            Text("默认使用电脑网站布局").foregroundStyle(.secondary)
                         }
+                        .multilineTextAlignment(.center)
+                        .padding()
+                        .allowsHitTesting(false)
                     }
-                if browser.isLoading {
-                    iconButton("停止", icon: "xmark") { browser.webView.stopLoading() }
+                }
+                if let error = selected.errorMessage {
+                    HStack(spacing: 12) {
+                        Text(error).font(.footnote)
+                        Spacer()
+                        Button("关闭", action: selected.clearError)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                }
+                if selected.isLoading {
+                    ProgressView(value: selected.progress)
+                        .progressViewStyle(.linear)
+                        .tint(.accentColor)
+                        .scaleEffect(x: 1, y: 0.5)
                 } else {
-                    iconButton("刷新", icon: "arrow.clockwise") { browser.webView.reload() }
-                        .disabled(browser.pageURL == nil)
+                    Divider()
                 }
+                bottomControls(isLandscape: geometry.size.width > geometry.size.height)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            if browser.isLoading {
-                ProgressView(value: browser.progress)
-                    .progressViewStyle(.linear)
-                    .tint(.accentColor)
-                    .scaleEffect(x: 1, y: 0.5)
-            } else {
-                Divider()
-            }
-            if let error = browser.errorMessage {
-                HStack(spacing: 12) {
-                    Text(error).font(.footnote)
-                    Spacer()
-                    Button("关闭", action: browser.clearError)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-            }
-            ZStack {
-                WebPage(webView: browser.webView)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                if browser.pageURL == nil, !browser.isLoading {
-                    VStack(spacing: 8) {
-                        Text("桌面浏览器").font(.title2.bold())
-                        Text("默认使用电脑网站布局").foregroundStyle(.secondary)
-                    }
-                    .multilineTextAlignment(.center)
-                    .padding()
-                    .allowsHitTesting(false)
-                }
-            }
-            Divider()
-            HStack {
-                toolbarButton("后退", icon: "chevron.left") { browser.webView.goBack() }
-                    .disabled(!browser.canGoBack)
-                Spacer()
-                toolbarButton("前进", icon: "chevron.right") { browser.webView.goForward() }
-                    .disabled(!browser.canGoForward)
-                Spacer()
-                toolbarButton("电脑版", icon: "desktopcomputer", action: browser.loadDesktopVersion)
-                    .disabled(browser.pageURL == nil)
-                Spacer()
-                toolbarButton("分享", icon: "square.and.arrow.up") {
-                    if let url = browser.pageURL { shareItem = ShareItem(url: url) }
-                }
-                .disabled(browser.pageURL == nil)
-            }
-            .padding(.horizontal, 24)
+            .frame(width: geometry.size.width, height: geometry.size.height)
+            .ignoresSafeArea(.keyboard, edges: editingAddress ? [] : .bottom)
         }
-        .ignoresSafeArea(.keyboard)
-        .onChange(of: browser.pageURL) { url in
-            if !editingAddress, let url { address = url.absoluteString }
+        .onChange(of: store.selectedTabID) { _ in
+            syncAddress(force: true)
         }
-        .sheet(item: $shareItem) { item in
-            ActivityView(items: [item.url])
+        .onChange(of: store.selectedTab.pageURL) { _ in
+            syncAddress(force: false)
+        }
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .share(let url):
+                ActivityView(items: [url])
+            case .tabs:
+                TabOverviewView(store: store)
+            }
         }
     }
 
+    @ViewBuilder
+    private func bottomControls(isLandscape: Bool) -> some View {
+        if isLandscape {
+            HStack(spacing: 2) {
+                backButton
+                forwardButton
+                addressField
+                reloadButton
+                desktopButton
+                shareButton
+                addTabButton
+                tabsButton
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+        } else {
+            VStack(spacing: 0) {
+                HStack(spacing: 4) {
+                    backButton
+                    forwardButton
+                    addressField
+                    reloadButton
+                }
+                .padding(.horizontal, 8)
+                .padding(.top, 4)
+                HStack(spacing: 0) {
+                    desktopButton
+                    Spacer()
+                    shareButton
+                    Spacer()
+                    addTabButton
+                    Spacer()
+                    tabsButton
+                }
+                .padding(.horizontal, 18)
+            }
+        }
+    }
+
+    private var addressField: some View {
+        TextField("搜索或输入网址", text: $address)
+            .textContentType(.URL)
+            .keyboardType(.webSearch)
+            .textInputAutocapitalization(.never)
+            .disableAutocorrection(true)
+            .submitLabel(.go)
+            .focused($editingAddress)
+            .onSubmit(openAddress)
+            .textFieldStyle(.roundedBorder)
+            .layoutPriority(1)
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Button("取消", action: cancelEditing)
+                    Spacer()
+                    Button("前往", action: openAddress)
+                        .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+    }
+
+    private var backButton: some View {
+        browserButton("后退", icon: "chevron.left") { selected.webView.goBack() }
+            .disabled(!selected.canGoBack)
+    }
+
+    private var forwardButton: some View {
+        browserButton("前进", icon: "chevron.right") { selected.webView.goForward() }
+            .disabled(!selected.canGoForward)
+    }
+
+    private var reloadButton: some View {
+        Group {
+            if selected.isLoading {
+                browserButton("停止", icon: "xmark") { selected.webView.stopLoading() }
+            } else {
+                browserButton("刷新", icon: "arrow.clockwise") { selected.webView.reload() }
+                    .disabled(selected.pageURL == nil)
+            }
+        }
+    }
+
+    private var desktopButton: some View {
+        browserButton("电脑版", icon: "desktopcomputer", action: selected.loadDesktopVersion)
+            .disabled(selected.pageURL == nil)
+    }
+
+    private var shareButton: some View {
+        browserButton("分享", icon: "square.and.arrow.up") {
+            editingAddress = false
+            if let url = selected.pageURL { activeSheet = .share(url) }
+        }
+        .disabled(selected.pageURL == nil)
+    }
+
+    private var addTabButton: some View {
+        browserButton("新建标签页", icon: "plus") {
+            editingAddress = false
+            store.addTab()
+        }
+    }
+
+    private var tabsButton: some View {
+        Button {
+            editingAddress = false
+            activeSheet = .tabs
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: "square.on.square")
+                    .font(.system(size: 18))
+                    .frame(width: 42, height: 42)
+                Text("\(store.tabs.count)")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill(Color.accentColor))
+                    .offset(x: 6, y: -3)
+            }
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel("标签页，共 \(store.tabs.count) 个")
+    }
+
+    private func browserButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 18))
+                .frame(width: 42, height: 42)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(title)
+    }
+
     private func openAddress() {
-        guard let url = browser.open(address) else { return }
+        guard let url = selected.open(address) else { return }
         address = url.absoluteString
         editingAddress = false
     }
 
     private func cancelEditing() {
-        address = browser.pageURL?.absoluteString ?? ""
+        address = selected.pageURL?.absoluteString ?? ""
         editingAddress = false
     }
 
-    private func iconButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .frame(width: 36, height: 36)
-        }
-        .accessibilityLabel(title)
+    private func syncAddress(force: Bool) {
+        guard force || !editingAddress else { return }
+        if force { editingAddress = false }
+        address = selected.pageURL?.absoluteString ?? ""
     }
+}
 
-    private func toolbarButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .frame(minWidth: 44, minHeight: 40)
+@MainActor
+private struct TabOverviewView: View {
+    @ObservedObject var store: BrowserStore
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationView {
+            List {
+                ForEach(store.tabs) { tab in
+                    TabOverviewRow(
+                        tab: tab,
+                        isSelected: tab.id == store.selectedTabID,
+                        select: {
+                            store.select(tab)
+                            dismiss()
+                        },
+                        close: { store.close(tab) }
+                    )
+                }
+            }
+            .listStyle(.plain)
+            .navigationTitle("标签页")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("完成") { dismiss() }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
+                        store.addTab()
+                        dismiss()
+                    } label: {
+                        Label("新建标签页", systemImage: "plus")
+                    }
+                }
+            }
         }
-        .accessibilityLabel(title)
+        .navigationViewStyle(.stack)
+    }
+}
+
+@MainActor
+private struct TabOverviewRow: View {
+    @ObservedObject var tab: BrowserTab
+    let isSelected: Bool
+    let select: () -> Void
+    let close: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button(action: select) {
+                HStack(spacing: 12) {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .foregroundColor(isSelected ? .accentColor : .secondary)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(tab.pageTitle)
+                            .font(.body)
+                            .foregroundColor(.primary)
+                            .lineLimit(1)
+                        Text(tab.pageURL?.absoluteString ?? "新标签页")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button(action: close) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(.secondary)
+                    .frame(width: 38, height: 38)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭标签页：\(tab.pageTitle)")
+        }
+        .padding(.vertical, 4)
     }
 }
 
