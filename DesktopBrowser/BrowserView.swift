@@ -14,6 +14,12 @@ struct DesktopBrowserApp: App {
     }
 }
 
+private enum DownloadState {
+    case running(name: String, fraction: Double?)
+    case finished(name: String, fileURL: URL)
+    case failed(name: String, message: String)
+}
+
 @MainActor
 private final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate, WKUIDelegate {
     let id = UUID()
@@ -26,11 +32,14 @@ private final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavi
     @Published private(set) var isLoading = false
     @Published private(set) var progress = 0.0
     @Published private(set) var errorMessage: String?
+    @Published private(set) var download: DownloadState?
 
     let webView: WKWebView
     var openPopup: (@MainActor (WKWebViewConfiguration) -> WKWebView?)?
     var closePopup: (@MainActor () -> Void)?
     private var observations: AnyCancellable?
+    private var downloadTask: URLSessionDownloadTask?
+    private var downloadObservation: AnyCancellable?
     private let log = Logger(subsystem: "local.desktopbrowser", category: "navigation")
 
     private static let desktopUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Safari/605.1.15"
@@ -194,58 +203,86 @@ private final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavi
 
     private static let desktopNavigatorScript = """
         (() => {
-            const userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Safari/605.1.15";
-            const override = (name, value) => {
-                try {
-                    Object.defineProperty(navigator, name, {
-                        configurable: true,
-                        get: () => value
-                    });
-                } catch (_) {}
+            const defProp = Object.defineProperty;
+            const removeProp = (owner, name) => {
+                try { delete owner[name]; } catch (_) {}
             };
-            override('userAgent', userAgent);
-            override('appVersion', '5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Safari/605.1.15');
-            override('platform', 'MacIntel');
-            override('maxTouchPoints', 0);
-            override('vendor', 'Apple Computer, Inc.');
-            override('vendorSub', '');
-            override('productSub', '20030107');
-            override('language', 'zh-CN');
-            override('languages', Object.freeze(['zh-CN', 'zh', 'en-US', 'en']));
-            override('webdriver', false);
-            try {
-                Object.defineProperty(navigator, 'userAgentData', {
-                    configurable: true,
-                    get: () => undefined
-                });
-                for (const target of [window,
-                                      typeof Window === 'undefined' ? null : Window.prototype,
-                                      typeof Document === 'undefined' ? null : Document.prototype,
-                                      typeof Element === 'undefined' ? null : Element.prototype]) {
-                    if (!target) continue;
-                    for (const name of ['ontouchstart', 'ontouchmove', 'ontouchend', 'ontouchcancel']) {
-                        try { delete target[name]; } catch (_) {}
-                    }
+
+            const nativeGetter = (name, value) => {
+                const getter = () => value;
+                try {
+                    return new Proxy(getter, {
+                        get: (target, prop, receiver) => {
+                            if (prop === 'toString') {
+                                return () => 'function get ' + name + '() { [native code] }';
+                            }
+                            return Reflect.get(target, prop, receiver);
+                        }
+                    });
+                } catch (_) {
+                    return getter;
                 }
-                try { delete window.orientation; } catch (_) {}
-                try { delete window.onorientationchange; } catch (_) {}
-            } catch (_) {}
-            const overrideScreen = (name, value) => {
-                try {
-                    Object.defineProperty(screen, name, {
-                        configurable: true,
-                        get: () => value
-                    });
-                } catch (_) {}
             };
+
+            const override = (prototype, instance, name, value) => {
+                const descriptor = {
+                    configurable: true,
+                    enumerable: true,
+                    get: nativeGetter(name, value)
+                };
+                if (prototype && name in prototype) {
+                    try {
+                        defProp(prototype, name, descriptor);
+                        return;
+                    } catch (_) {}
+                }
+                try { defProp(instance, name, descriptor); } catch (_) {}
+            };
+
+            const navigatorPrototype = typeof Navigator === 'undefined' ? null : Navigator.prototype;
+            const screenPrototype = typeof Screen === 'undefined' ? null : Screen.prototype;
+            const overrideNavigator = (name, value) => override(navigatorPrototype, navigator, name, value);
+
+            const desktopUserAgent = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Safari/605.1.15';
+            overrideNavigator('userAgent', desktopUserAgent);
+            overrideNavigator('appVersion', desktopUserAgent.replace('Mozilla/', ''));
+            overrideNavigator('platform', 'MacIntel');
+            overrideNavigator('maxTouchPoints', 0);
+            overrideNavigator('vendor', 'Apple Computer, Inc.');
+            overrideNavigator('vendorSub', '');
+            overrideNavigator('productSub', '20030107');
+            overrideNavigator('language', 'zh-CN');
+            overrideNavigator('languages', Object.freeze(['zh-CN', 'zh', 'en-US', 'en']));
+            if ('webdriver' in navigator) {
+                overrideNavigator('webdriver', false);
+            }
+
+            // Desktop Safari exposes no userAgentData at all; make its absence real
+            removeProp(navigator, 'userAgentData');
+            if (navigatorPrototype) removeProp(navigatorPrototype, 'userAgentData');
+
+            for (const target of [window,
+                                  typeof Window === 'undefined' ? null : Window.prototype,
+                                  typeof Document === 'undefined' ? null : Document.prototype,
+                                  typeof Element === 'undefined' ? null : Element.prototype]) {
+                if (!target) continue;
+                for (const name of ['ontouchstart', 'ontouchmove', 'ontouchend', 'ontouchcancel']) {
+                    removeProp(target, name);
+                }
+            }
+            removeProp(window, 'orientation');
+            removeProp(window, 'onorientationchange');
+
+            const overrideScreen = (name, value) => override(screenPrototype, screen, name, value);
             overrideScreen('width', 1440);
             overrideScreen('height', 900);
             overrideScreen('availWidth', 1440);
             overrideScreen('availHeight', 860);
             overrideScreen('colorDepth', 24);
             overrideScreen('pixelDepth', 24);
+
             try {
-                Object.defineProperty(window, 'devicePixelRatio', {
+                defProp(window, 'devicePixelRatio', {
                     configurable: true,
                     get: () => 1
                 });
@@ -437,6 +474,127 @@ private final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavi
         let rawTitle = (webView.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let nextTitle = rawTitle.isEmpty ? (webView.url?.host ?? "新标签页") : rawTitle
         if pageTitle != nextTitle { pageTitle = nextTitle }
+    }
+
+    private static func isDownloadResponse(_ response: HTTPURLResponse) -> Bool {
+        let disposition = response.value(forHTTPHeaderField: "Content-Disposition")?.lowercased() ?? ""
+        if disposition.contains("attachment") { return true }
+        let mime = (response.mimeType ?? "").lowercased()
+        guard !mime.isEmpty else { return false }
+        if mime.hasPrefix("text/") || mime.hasPrefix("image/")
+            || mime.hasPrefix("video/") || mime.hasPrefix("audio/") { return false }
+        if mime.contains("javascript") || mime.contains("xhtml") || mime.hasSuffix("+xml") { return false }
+        let viewable: [String] = ["application/pdf", "application/json", "application/xml", "application/rss+xml"]
+        if viewable.contains(mime) { return false }
+        return true
+    }
+
+    private static func sanitizedFileName(_ raw: String) -> String {
+        let safe = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: { "/\\:*?\"<>|".contains($0) })
+            .joined(separator: "_")
+        return safe.isEmpty ? "download" : String(safe.prefix(120))
+    }
+
+    private static func storeDownloadedFile(_ temporaryURL: URL, named: String) -> DownloadState {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DesktopBrowserDownloads", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            var destination = directory.appendingPathComponent(named)
+            if FileManager.default.fileExists(atPath: destination.path) {
+                let base = (named as NSString).deletingPathExtension
+                let ext = (named as NSString).pathExtension
+                let suffix = ext.isEmpty ? "" : ".\(ext)"
+                destination = directory.appendingPathComponent("\(base)-\(Int(Date().timeIntervalSince1970))\(suffix)")
+            }
+            try? FileManager.default.removeItem(at: destination)
+            try FileManager.default.moveItem(at: temporaryURL, to: destination)
+            return .finished(name: named, fileURL: destination)
+        } catch {
+            return .failed(name: named, message: "保存失败：\(error.localizedDescription)")
+        }
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        guard navigationResponse.isForMainFrame,
+              let response = navigationResponse.response as? HTTPURLResponse,
+              let url = response.url,
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              Self.isDownloadResponse(response) else {
+            decisionHandler(.allow)
+            return
+        }
+        decisionHandler(.cancel)
+        startDownload(url: url, suggestedName: response.suggestedFilename)
+    }
+
+    func startDownload(url: URL, suggestedName: String) {
+        cancelDownload()
+        let name = Self.sanitizedFileName(suggestedName)
+        download = .running(name: name, fraction: nil)
+        log.info("⬇️ download started — url=\(url.absoluteString, privacy: .public) name=\(name, privacy: .public)")
+
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 180)
+        request.setValue(Self.desktopUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+        if let referer = pageURL {
+            request.setValue(referer.absoluteString, forHTTPHeaderField: "Referer")
+        }
+
+        let session = URLSession(configuration: .default)
+        let task = session.downloadTask(with: request) { [weak self] temporaryURL, _, error in
+            session.finishTasksAndInvalidate()
+            let result: DownloadState
+            if let error {
+                result = .failed(name: name, message: "网络错误：\(error.localizedDescription)")
+            } else if let temporaryURL {
+                result = Self.storeDownloadedFile(temporaryURL, named: name)
+            } else {
+                result = .failed(name: name, message: "服务器未返回文件内容")
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.downloadObservation = nil
+                self.downloadTask = nil
+                self.download = result
+            }
+        }
+        downloadTask = task
+        task.resume()
+
+        downloadObservation = Publishers.MergeMany([
+            task.publisher(for: \.countOfBytesReceived).map { _ in () }.eraseToAnyPublisher(),
+            task.publisher(for: \.countOfBytesExpectedToSend).map { _ in () }.eraseToAnyPublisher()
+        ])
+        .sink { [weak task] _ in
+            guard let task else { return }
+            let expected = task.countOfBytesExpectedToSend
+            let received = task.countOfBytesReceived
+            guard expected > 0 else { return }
+            Task { @MainActor [weak self] in
+                guard let self, case .running(let runningName, let previous) = self.download else { return }
+                let fraction = min(1.0, Double(received) / Double(expected))
+                if fraction > (previous ?? -1) + 0.004 || fraction >= 1.0 {
+                    self.download = .running(name: runningName, fraction: fraction)
+                }
+            }
+        }
+    }
+
+    func cancelDownload() {
+        downloadTask?.cancel()
+        downloadTask = nil
+        downloadObservation = nil
+        download = nil
+    }
+
+    func dismissDownloadStatus() {
+        if case .finished(_, let fileURL) = download {
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+        download = nil
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
@@ -764,6 +922,56 @@ private struct BrowserView: View {
         }
     }
 
+    private func downloadBanner(_ download: DownloadState) -> some View {
+        HStack(spacing: 10) {
+            switch download {
+            case .running(let name, let fraction):
+                Image(systemName: "arrow.down.circle")
+                    .font(.system(size: 16))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("正在下载 \(name)")
+                        .font(.footnote)
+                        .lineLimit(1)
+                    if let fraction {
+                        ProgressView(value: fraction)
+                            .progressViewStyle(.linear)
+                    } else {
+                        ProgressView()
+                            .progressViewStyle(.linear)
+                    }
+                }
+                Spacer()
+                Button("取消") { selected.cancelDownload() }
+                    .font(.footnote)
+            case .finished(let name, let fileURL):
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 16))
+                    .foregroundColor(.green)
+                Text("已下载 \(name)")
+                    .font(.footnote)
+                    .lineLimit(1)
+                Spacer()
+                Button("打开") { activeSheet = .share(fileURL) }
+                    .font(.footnote)
+                Button("完成") { selected.dismissDownloadStatus() }
+                    .font(.footnote)
+            case .failed(let name, let message):
+                Image(systemName: "exclamationmark.circle")
+                    .font(.system(size: 16))
+                    .foregroundColor(.orange)
+                Text("\(name)：\(message)")
+                    .font(.footnote)
+                    .lineLimit(2)
+                Spacer()
+                Button("关闭") { selected.dismissDownloadStatus() }
+                    .font(.footnote)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(Color(.secondarySystemBackground))
+    }
+
     private func tabColumn(isLandscape: Bool, geometry: GeometryProxy) -> some View {
         VStack(spacing: 0) {
             ZStack {
@@ -789,6 +997,9 @@ private struct BrowserView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
+            }
+            if let download = selected.download {
+                downloadBanner(download)
             }
             if selected.isLoading {
                 ProgressView(value: selected.progress)
