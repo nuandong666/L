@@ -163,6 +163,30 @@ private final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavi
             override('userAgent', userAgent);
             override('appVersion', '5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Safari/605.1.15');
             override('platform', 'MacIntel');
+            override('maxTouchPoints', 0);
+            override('vendor', 'Apple Computer, Inc.');
+            override('vendorSub', '');
+            override('productSub', '20030107');
+            override('language', 'zh-CN');
+            override('languages', Object.freeze(['zh-CN', 'zh', 'en-US', 'en']));
+            override('webdriver', false);
+            try {
+                Object.defineProperty(navigator, 'userAgentData', {
+                    configurable: true,
+                    get: () => undefined
+                });
+                for (const target of [window,
+                                      typeof Window === 'undefined' ? null : Window.prototype,
+                                      typeof Document === 'undefined' ? null : Document.prototype,
+                                      typeof Element === 'undefined' ? null : Element.prototype]) {
+                    if (!target) continue;
+                    for (const name of ['ontouchstart', 'ontouchmove', 'ontouchend', 'ontouchcancel']) {
+                        try { delete target[name]; } catch (_) {}
+                    }
+                }
+                try { delete window.orientation; } catch (_) {}
+                try { delete window.onorientationchange; } catch (_) {}
+            } catch (_) {}
             const overrideScreen = (name, value) => {
                 try {
                     Object.defineProperty(screen, name, {
@@ -174,7 +198,15 @@ private final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavi
             overrideScreen('width', 1440);
             overrideScreen('height', 900);
             overrideScreen('availWidth', 1440);
-            overrideScreen('availHeight', 900);
+            overrideScreen('availHeight', 860);
+            overrideScreen('colorDepth', 24);
+            overrideScreen('pixelDepth', 24);
+            try {
+                Object.defineProperty(window, 'devicePixelRatio', {
+                    configurable: true,
+                    get: () => 1
+                });
+            } catch (_) {}
         })();
         """
 
@@ -320,8 +352,7 @@ private final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavi
 
     private static func desktopRequest(for url: URL) -> URLRequest {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
-        request.setValue("?0", forHTTPHeaderField: "Sec-CH-UA-Mobile")
-        request.setValue("\"macOS\"", forHTTPHeaderField: "Sec-CH-UA-Platform")
+        request.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
         return request
     }
 
@@ -365,7 +396,70 @@ private final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavi
                  preferences: WKWebpagePreferences,
                  decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
         preferences.preferredContentMode = .desktop
-        decisionHandler(.allow, preferences)
+        let url = navigationAction.request.url
+        guard let scheme = url?.scheme?.lowercased() else {
+            decisionHandler(.cancel, preferences)
+            return
+        }
+        if scheme == "http" || scheme == "https" || scheme == "about" || scheme == "blob" {
+            decisionHandler(.allow, preferences)
+            return
+        }
+        if scheme == "bilibili" {
+            if let fallback = Self.bilibiliFallbackURL(from: url) {
+                webView.load(Self.desktopRequest(for: fallback))
+            }
+            decisionHandler(.cancel, preferences)
+            return
+        }
+        if scheme == "intent" {
+            if let fallback = Self.intentFallbackURL(from: url) {
+                webView.load(Self.desktopRequest(for: fallback))
+            }
+            decisionHandler(.cancel, preferences)
+            return
+        }
+        // Keep web-only navigation inside WKWebView instead of handing custom schemes to iOS apps.
+        decisionHandler(.cancel, preferences)
+    }
+
+    private static func bilibiliFallbackURL(from url: URL?) -> URL? {
+        guard let components = url.flatMap({ URLComponents(url: $0, resolvingAgainstBaseURL: false) }),
+              let host = components.host?.lowercased() else { return nil }
+        let parts = components.path.split(separator: "/").map(String.init)
+        guard let first = parts.first else { return nil }
+        if host == "video" {
+            let id = first.allSatisfy(\.isNumber) ? "av\(first)" : first
+            guard id.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }) else { return nil }
+            return URL(string: "https://www.bilibili.com/video/\(id)")
+        }
+        if host == "bangumi", first == "play", parts.count >= 2 {
+            let id = parts[1]
+            guard id.allSatisfy({ $0.isLetter || $0.isNumber }) else { return nil }
+            return URL(string: "https://www.bilibili.com/bangumi/play/\(id)")
+        }
+        return nil
+    }
+
+    private static func intentFallbackURL(from url: URL?) -> URL? {
+        guard let components = url.flatMap({ URLComponents(url: $0, resolvingAgainstBaseURL: false) }) else { return nil }
+        let fragmentFields = components.fragment?.split(separator: ";").map(String.init) ?? []
+        if let fallbackField = fragmentFields.first(where: { $0.hasPrefix("S.browser_fallback_url=") }),
+           let encoded = fallbackField.removingPercentEncoding,
+           let fallback = String(encoded.dropFirst("S.browser_fallback_url=".count)).removingPercentEncoding,
+           let fallbackURL = webURL(fallback) {
+            return fallbackURL
+        }
+        guard let target = components.host, !target.isEmpty else { return nil }
+        let schemeField = fragmentFields.first(where: { $0.hasPrefix("scheme=") })
+        let scheme = schemeField.map { String($0.dropFirst("scheme=".count)) } ?? "https"
+        guard scheme == "http" || scheme == "https" else { return nil }
+        var web = URLComponents()
+        web.scheme = scheme
+        web.host = target
+        web.path = components.path.isEmpty ? "/" : components.path
+        web.query = components.query
+        return web.url
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation?) {
@@ -563,6 +657,7 @@ private struct BrowserView: View {
     @State private var activeSheet: BrowserSheet?
     @State private var addressSwipeToast: String?
     @State private var addressSwipeToastTask: Task<Void, Never>?
+    @State private var keyboardTop: CGFloat = .greatestFiniteMagnitude
     @FocusState private var editingAddress: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -609,9 +704,10 @@ private struct BrowserView: View {
                     Divider()
                 }
                 bottomControls(isLandscape: geometry.size.width > geometry.size.height)
+                    .padding(.bottom, keyboardOverlap(in: geometry))
+                    .animation(.easeOut(duration: 0.22), value: keyboardTop)
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
-            .ignoresSafeArea(.keyboard, edges: editingAddress ? [] : .bottom)
             .overlay(alignment: .top) {
                 if let addressSwipeToast {
                     Text(addressSwipeToast)
@@ -627,6 +723,7 @@ private struct BrowserView: View {
             }
             .animation(.easeOut(duration: 0.18), value: addressSwipeToast)
         }
+        .ignoresSafeArea(.keyboard, edges: .bottom)
         .onChange(of: store.selectedTabID) { _ in
             syncAddress(force: true)
         }
@@ -635,6 +732,13 @@ private struct BrowserView: View {
         }
         .onDisappear {
             addressSwipeToastTask?.cancel()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { notification in
+            guard let frame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
+            keyboardTop = frame.minY
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            keyboardTop = .greatestFiniteMagnitude
         }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
@@ -698,28 +802,29 @@ private struct BrowserView: View {
     }
 
     private var addressField: some View {
-        TextField("搜索或输入网址", text: $address)
-            .textContentType(.URL)
-            .keyboardType(.webSearch)
-            .textInputAutocapitalization(.never)
-            .disableAutocorrection(true)
-            .submitLabel(.go)
-            .focused($editingAddress)
-            .onSubmit(openAddress)
-            .textFieldStyle(.roundedBorder)
-            .layoutPriority(1)
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 24, coordinateSpace: .local)
-                    .onEnded(handleAddressSwipe)
-            )
-            .toolbar {
-                ToolbarItemGroup(placement: .keyboard) {
-                    Button("取消", action: cancelEditing)
-                    Spacer()
-                    Button("前往", action: openAddress)
-                        .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
+        AddressTextField(
+            text: $address,
+            focus: Binding(
+                get: { editingAddress },
+                set: { editingAddress = $0 }
+            ),
+            placeholder: "搜索或输入网址",
+            onSubmit: openAddress
+        )
+        .frame(maxWidth: .infinity)
+        .layoutPriority(1)
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 24, coordinateSpace: .local)
+                .onEnded(handleAddressSwipe)
+        )
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Button("取消", action: cancelEditing)
+                Spacer()
+                Button("前往", action: openAddress)
+                    .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
+        }
     }
 
     private var reloadButton: some View {
@@ -813,6 +918,10 @@ private struct BrowserView: View {
         } else {
             showAddressSwipeToast(offset > 0 ? "已是最后一个标签页" : "已是第一个标签页")
         }
+    }
+
+    private func keyboardOverlap(in geometry: GeometryProxy) -> CGFloat {
+        max(0, geometry.frame(in: .global).maxY - keyboardTop)
     }
 
     private func showAddressSwipeToast(_ message: String) {
@@ -928,4 +1037,73 @@ private struct WebPage: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView { webView }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+
+@MainActor
+private struct AddressTextField: UIViewRepresentable {
+    @Binding var text: String
+    @Binding var focus: Bool
+    let placeholder: String
+    let onSubmit: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> UITextField {
+        let field = UITextField()
+        field.delegate = context.coordinator
+        field.borderStyle = .roundedRect
+        field.clearButtonMode = .whileEditing
+        field.returnKeyType = .go
+        field.keyboardType = .webSearch
+        field.autocapitalizationType = .none
+        field.autocorrectionType = .no
+        field.textContentType = .URL
+        field.placeholder = placeholder
+        field.adjustsFontForContentSizeCategory = true
+        field.font = UIFont.preferredFont(forTextStyle: .body)
+        field.addTarget(context.coordinator, action: #selector(Coordinator.textChanged(_:)), for: .editingChanged)
+        return field
+    }
+
+    func updateUIView(_ field: UITextField, context: Context) {
+        context.coordinator.parent = self
+        if field.text != text {
+            field.text = text
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UITextFieldDelegate {
+        var parent: AddressTextField
+
+        init(parent: AddressTextField) {
+            self.parent = parent
+        }
+
+        @objc func textChanged(_ field: UITextField) {
+            if parent.text != (field.text ?? "") {
+                parent.text = field.text ?? ""
+            }
+        }
+
+        func textFieldDidBeginEditing(_ textField: UITextField) {
+            if !parent.focus { parent.focus = true }
+        }
+
+        func textFieldDidEndEditing(_ textField: UITextField) {
+            if parent.focus { parent.focus = false }
+        }
+
+        func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+            parent.onSubmit()
+            return true
+        }
+
+        func textFieldShouldClear(_ textField: UITextField) -> Bool {
+            if parent.text != "" { parent.text = "" }
+            return true
+        }
+    }
 }
