@@ -707,6 +707,7 @@ private struct BrowserView: View {
     @State private var addressSwipeToastTask: Task<Void, Never>?
     @State private var keyboardTop: CGFloat = .greatestFiniteMagnitude
     @FocusState private var editingAddress: Bool
+    @State private var addressController = AddressFieldController()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var selected: BrowserTab { store.selectedTab }
@@ -865,6 +866,7 @@ private struct BrowserView: View {
                     get: { editingAddress },
                     set: { editingAddress = $0 }
                 ),
+                controller: addressController,
                 placeholder: "搜索或输入网址",
                 onSubmit: openAddress
             )
@@ -961,7 +963,7 @@ private struct BrowserView: View {
 
     private var shareButton: some View {
         browserButton("分享", icon: "square.and.arrow.up") {
-            editingAddress = false
+            endAddressEditing()
             if let url = selected.pageURL { activeSheet = .share(url) }
         }
         .disabled(selected.pageURL == nil)
@@ -969,14 +971,14 @@ private struct BrowserView: View {
 
     private var addTabButton: some View {
         browserButton("新建标签页", icon: "plus") {
-            editingAddress = false
+            endAddressEditing()
             store.addTab()
         }
     }
 
     private var tabsButton: some View {
         Button {
-            editingAddress = false
+            endAddressEditing()
             activeSheet = .tabs
         } label: {
             ZStack(alignment: .topTrailing) {
@@ -1009,22 +1011,26 @@ private struct BrowserView: View {
     private func openAddress() {
         guard let url = selected.open(address) else { return }
         address = url.absoluteString
-        editingAddress = false
+        endAddressEditing()
     }
 
     private func cancelEditing() {
         address = selected.pageURL?.absoluteString ?? ""
-        editingAddress = false
+        endAddressEditing()
     }
 
     private func dismissAddressKeyboard() {
+        endAddressEditing()
+    }
+
+    private func endAddressEditing() {
         editingAddress = false
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        addressController.field?.resignFirstResponder()
     }
 
     private func syncAddress(force: Bool) {
         guard force || !editingAddress else { return }
-        if force { editingAddress = false }
+        if force { endAddressEditing() }
         address = selected.pageURL?.absoluteString ?? ""
     }
 
@@ -1167,9 +1173,15 @@ private struct WebPage: UIViewRepresentable {
 }
 
 @MainActor
+private final class AddressFieldController {
+    weak var field: UITextField?
+}
+
+@MainActor
 private struct AddressTextField: UIViewRepresentable {
     @Binding var text: String
     @Binding var focus: Bool
+    let controller: AddressFieldController
     let placeholder: String
     let onSubmit: () -> Void
 
@@ -1194,22 +1206,15 @@ private struct AddressTextField: UIViewRepresentable {
         field.adjustsFontForContentSizeCategory = true
         field.font = UIFont.preferredFont(forTextStyle: .body)
         field.addTarget(context.coordinator, action: #selector(Coordinator.textChanged(_:)), for: .editingChanged)
+        controller.field = field
         return field
     }
 
     func updateUIView(_ field: UITextField, context: Context) {
         context.coordinator.parent = self
+        controller.field = field
         if field.text != text {
             field.text = text
-        }
-        if focus != field.isFirstResponder {
-            DispatchQueue.main.async {
-                if focus {
-                    field.becomeFirstResponder()
-                } else {
-                    field.resignFirstResponder()
-                }
-            }
         }
     }
 
@@ -1232,9 +1237,7 @@ private struct AddressTextField: UIViewRepresentable {
         }
 
         func textFieldDidEndEditing(_ textField: UITextField) {
-            DispatchQueue.main.async {
-                if self.parent.focus { self.parent.focus = false }
-            }
+            if parent.focus { parent.focus = false }
         }
 
         func textFieldShouldReturn(_ textField: UITextField) -> Bool {
