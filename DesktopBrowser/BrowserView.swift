@@ -14,7 +14,7 @@ struct DesktopBrowserApp: App {
     }
 }
 
-private enum DownloadState {
+enum DownloadState {
     case running(name: String, fraction: Double?)
     case finished(name: String, fileURL: URL)
     case failed(name: String, message: String)
@@ -156,8 +156,7 @@ private final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavi
                 const head = document.head;
                 if (!head) return;
                 ensureTapStyle();
-                const landscape = window.matchMedia('(orientation: landscape)').matches;
-                const value = landscape ? 'width=1280' : 'width=1024';
+                const value = 'width=device-width, initial-scale=1';
                 const viewports = head.querySelectorAll('meta[name="viewport" i]');
                 if (viewports.length === 0) {
                     const viewport = document.createElement('meta');
@@ -281,12 +280,6 @@ private final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavi
             overrideScreen('colorDepth', 24);
             overrideScreen('pixelDepth', 24);
 
-            try {
-                defProp(window, 'devicePixelRatio', {
-                    configurable: true,
-                    get: () => 1
-                });
-            } catch (_) {}
         })();
         """
 
@@ -476,7 +469,7 @@ private final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavi
         if pageTitle != nextTitle { pageTitle = nextTitle }
     }
 
-    private static func isDownloadResponse(_ response: HTTPURLResponse) -> Bool {
+    nonisolated private static func isDownloadResponse(_ response: HTTPURLResponse) -> Bool {
         let disposition = response.value(forHTTPHeaderField: "Content-Disposition")?.lowercased() ?? ""
         if disposition.contains("attachment") { return true }
         let mime = (response.mimeType ?? "").lowercased()
@@ -489,14 +482,14 @@ private final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavi
         return true
     }
 
-    private static func sanitizedFileName(_ raw: String) -> String {
+    nonisolated private static func sanitizedFileName(_ raw: String) -> String {
         let safe = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .split(whereSeparator: { "/\\:*?\"<>|".contains($0) })
             .joined(separator: "_")
         return safe.isEmpty ? "download" : String(safe.prefix(120))
     }
 
-    private static func storeDownloadedFile(_ temporaryURL: URL, named: String) -> DownloadState {
+    nonisolated private static func storeDownloadedFile(_ temporaryURL: URL, named: String) -> DownloadState {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("DesktopBrowserDownloads", isDirectory: true)
         do {
