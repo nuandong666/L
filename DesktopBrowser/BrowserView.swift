@@ -20,6 +20,18 @@ enum DownloadState {
     case failed(name: String, message: String)
 }
 
+enum DownloadOutcome {
+    case finished(name: String, fileURL: URL)
+    case failed(name: String, message: String)
+
+    var state: DownloadState {
+        switch self {
+        case .finished(let name, let fileURL): return .finished(name: name, fileURL: fileURL)
+        case .failed(let name, let message): return .failed(name: name, message: message)
+        }
+    }
+}
+
 @MainActor
 private final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavigationDelegate, WKUIDelegate {
     let id = UUID()
@@ -489,7 +501,7 @@ private final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavi
         return safe.isEmpty ? "download" : String(safe.prefix(120))
     }
 
-    nonisolated private static func storeDownloadedFile(_ temporaryURL: URL, named: String) -> DownloadState {
+    nonisolated private static func storeDownloadedFile(_ temporaryURL: URL, named: String) -> DownloadOutcome {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("DesktopBrowserDownloads", isDirectory: true)
         do {
@@ -543,7 +555,7 @@ private final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavi
             if let error {
                 result = .failed(name: name, message: "网络错误：\(error.localizedDescription)")
             } else if let temporaryURL {
-                result = Self.storeDownloadedFile(temporaryURL, named: name)
+                result = Self.storeDownloadedFile(temporaryURL, named: name).state
             } else {
                 result = .failed(name: name, message: "服务器未返回文件内容")
             }
