@@ -169,24 +169,21 @@ private final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavi
                 const head = document.head;
                 if (!head) return;
                 ensureTapStyle();
-                const own = head.querySelector('meta[name="viewport" i]:not(#' + viewportMetaId + ')');
-                const injected = head.querySelector('#' + viewportMetaId);
-                if (own) {
-                    // 响应式站点自带 viewport：尊重站点意图，不覆盖
-                    if (injected) injected.remove();
-                    return;
-                }
-                // 纯桌面页面（无 viewport）：给桌面布局宽度，由 WebKit 整体缩放到屏幕
+                // 默认桌面版：所有页面统一桌面视口，站点自带的也改写，
+                // 由 WebKit 整体缩放到屏幕（响应式站点因此走桌面断点）
                 const value = window.innerWidth > window.innerHeight ? 'width=1280' : 'width=1024';
-                if (injected) {
-                    if (injected.content !== value) injected.content = value;
+                const viewports = head.querySelectorAll('meta[name="viewport" i]');
+                if (viewports.length === 0) {
+                    const viewport = document.createElement('meta');
+                    viewport.name = 'viewport';
+                    viewport.id = viewportMetaId;
+                    viewport.content = value;
+                    head.appendChild(viewport);
                     return;
                 }
-                const viewport = document.createElement('meta');
-                viewport.name = 'viewport';
-                viewport.id = viewportMetaId;
-                viewport.content = value;
-                head.appendChild(viewport);
+                for (const viewport of viewports) {
+                    if (viewport.content !== value) viewport.content = value;
+                }
             };
 
             const scheduleViewport = () => {
