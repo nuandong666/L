@@ -124,6 +124,7 @@ private final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavi
         (() => {
             let timer = null;
             const tapStyleId = '__desktop_tap_style';
+            const viewportMetaId = '__desktop_viewport';
 
             const ensureTapStyle = () => {
                 if (document.head.querySelector('#' + tapStyleId)) return;
@@ -168,18 +169,24 @@ private final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavi
                 const head = document.head;
                 if (!head) return;
                 ensureTapStyle();
-                const value = 'width=device-width, initial-scale=1';
-                const viewports = head.querySelectorAll('meta[name="viewport" i]');
-                if (viewports.length === 0) {
-                    const viewport = document.createElement('meta');
-                    viewport.name = 'viewport';
-                    viewport.content = value;
-                    head.appendChild(viewport);
+                const own = head.querySelector('meta[name="viewport" i]:not(#' + viewportMetaId + ')');
+                const injected = head.querySelector('#' + viewportMetaId);
+                if (own) {
+                    // 响应式站点自带 viewport：尊重站点意图，不覆盖
+                    if (injected) injected.remove();
                     return;
                 }
-                for (const viewport of viewports) {
-                    if (viewport.content !== value) viewport.content = value;
+                // 纯桌面页面（无 viewport）：给桌面布局宽度，由 WebKit 整体缩放到屏幕
+                const value = window.innerWidth > window.innerHeight ? 'width=1280' : 'width=1024';
+                if (injected) {
+                    if (injected.content !== value) injected.content = value;
+                    return;
                 }
+                const viewport = document.createElement('meta');
+                viewport.name = 'viewport';
+                viewport.id = viewportMetaId;
+                viewport.content = value;
+                head.appendChild(viewport);
             };
 
             const scheduleViewport = () => {
@@ -917,6 +924,9 @@ private struct BrowserView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
             keyboardTop = .greatestFiniteMagnitude
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
+            keyboardTop = .greatestFiniteMagnitude
+        }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
             case .share(let url):
@@ -1015,8 +1025,9 @@ private struct BrowserView: View {
                 Divider()
             }
             bottomControls(isLandscape: isLandscape)
-                .padding(.bottom, keyboardOverlap(in: geometry))
+                .padding(.bottom, editingAddress ? keyboardOverlap(in: geometry) : 0)
                 .animation(.easeOut(duration: 0.22), value: keyboardTop)
+                .animation(.easeOut(duration: 0.22), value: editingAddress)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
