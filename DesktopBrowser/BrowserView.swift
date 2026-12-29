@@ -522,7 +522,7 @@ private final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavi
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
-                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+                 decisionHandler: @escaping @MainActor @Sendable (WKNavigationResponsePolicy) -> Void) {
         guard navigationResponse.isForMainFrame,
               let response = navigationResponse.response as? HTTPURLResponse,
               let url = response.url,
@@ -532,7 +532,7 @@ private final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavi
             return
         }
         decisionHandler(.cancel)
-        startDownload(url: url, suggestedName: response.suggestedFilename)
+        startDownload(url: url, suggestedName: response.suggestedFilename ?? url.lastPathComponent)
     }
 
     func startDownload(url: URL, suggestedName: String) {
@@ -604,7 +604,7 @@ private final class BrowserTab: NSObject, ObservableObject, Identifiable, WKNavi
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  preferences: WKWebpagePreferences,
-                 decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
+                 decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
         preferences.preferredContentMode = .desktop
         let url = navigationAction.request.url
         guard let scheme = url?.scheme?.lowercased() else {
