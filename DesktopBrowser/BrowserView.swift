@@ -1025,9 +1025,8 @@ private struct BrowserView: View {
                 Divider()
             }
             bottomControls(isLandscape: isLandscape)
-                .padding(.bottom, editingAddress ? keyboardOverlap(in: geometry) : 0)
+                .padding(.bottom, keyboardOverlap(in: geometry))
                 .animation(.easeOut(duration: 0.22), value: keyboardTop)
-                .animation(.easeOut(duration: 0.22), value: editingAddress)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -1099,7 +1098,9 @@ private struct BrowserView: View {
                 ),
                 controller: addressController,
                 placeholder: "搜索或输入网址",
-                onSubmit: openAddress
+                onSubmit: openAddress,
+                onCancel: cancelEditing,
+                onDismissKeyboard: dismissAddressKeyboard
             )
             .frame(height: 38)
             .padding(.horizontal, historyPreviewInset)
@@ -1115,7 +1116,6 @@ private struct BrowserView: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(Color.secondary.opacity(0.28), lineWidth: 1)
         }
-        .layoutPriority(1)
         .simultaneousGesture(
             DragGesture(minimumDistance: 24, coordinateSpace: .local)
                 .onChanged { value in
@@ -1131,16 +1131,6 @@ private struct BrowserView: View {
                     handleAddressSwipe(value)
                 }
         )
-        .toolbar {
-            ToolbarItemGroup(placement: .keyboard) {
-                Button("取消", action: cancelEditing)
-                Spacer()
-                Button("收起键盘", action: dismissAddressKeyboard)
-                Spacer()
-                Button("前往", action: openAddress)
-                    .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
     }
 
     private var historyPreviewInset: CGFloat {
@@ -1415,6 +1405,8 @@ private struct AddressTextField: UIViewRepresentable {
     let controller: AddressFieldController
     let placeholder: String
     let onSubmit: () -> Void
+    let onCancel: () -> Void
+    let onDismissKeyboard: () -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -1436,7 +1428,19 @@ private struct AddressTextField: UIViewRepresentable {
         field.placeholder = placeholder
         field.adjustsFontForContentSizeCategory = true
         field.font = UIFont.preferredFont(forTextStyle: .body)
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         field.addTarget(context.coordinator, action: #selector(Coordinator.textChanged(_:)), for: .editingChanged)
+        let accessory = UIToolbar()
+        accessory.sizeToFit()
+        accessory.items = [
+            UIBarButtonItem(title: "取消", style: .plain, target: context.coordinator, action: #selector(Coordinator.accessoryCancel)),
+            UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil),
+            UIBarButtonItem(title: "收起键盘", style: .plain, target: context.coordinator, action: #selector(Coordinator.accessoryDismiss)),
+            UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil),
+            UIBarButtonItem(title: "前往", style: .done, target: context.coordinator, action: #selector(Coordinator.accessoryGo)),
+        ]
+        field.inputAccessoryView = accessory
         controller.field = field
         return field
     }
@@ -1462,6 +1466,10 @@ private struct AddressTextField: UIViewRepresentable {
                 parent.text = field.text ?? ""
             }
         }
+
+        @objc func accessoryCancel() { parent.onCancel() }
+        @objc func accessoryDismiss() { parent.onDismissKeyboard() }
+        @objc func accessoryGo() { parent.onSubmit() }
 
         func textFieldDidBeginEditing(_ textField: UITextField) {
             if !parent.focus { parent.focus = true }
